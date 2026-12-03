@@ -10,7 +10,7 @@ std::wstring intervalMessage;
 std::vector<std::pair<Gdiplus::RectF,int>> settingsActions;
 enum { ACT_TAB=500,ACT_CLOSE=510,ACT_OPACITY=511,ACT_FONT_MINUS=512,ACT_FONT_PLUS,ACT_SOUND,ACT_FIVE,ACT_WEEK,ACT_TEST_SOUND,ACT_RESET_USAGE=550,ACT_REFRESH_CREDITS,ACT_HISTORY_PREV,ACT_HISTORY_NEXT,
  ACT_REFRESH_TOGGLE,ACT_REFRESH_SAVE,ACT_CREDITS_PREV,ACT_CREDITS_NEXT,
- ACT_UPDATE_AUTO,ACT_UPDATE_CHECK,ACT_UPDATE_INSTALL,ACT_UPDATE_PAGE,ACT_UPDATE_NOTES,ACT_STARTUP_CONNECTION };
+ ACT_AUTO_WINDOW,ACT_UPDATE_AUTO,ACT_UPDATE_CHECK,ACT_UPDATE_INSTALL,ACT_UPDATE_PAGE,ACT_UPDATE_NOTES,ACT_STARTUP_CONNECTION };
 std::wstring localDate(std::int64_t timestamp, bool includeTime = false) {
     if (timestamp <= 0) return L"Unknown";
     auto value = static_cast<std::time_t>(timestamp);
@@ -101,6 +101,7 @@ case ACT_REFRESH_SAVE:saveRefreshInterval();break;
 case ACT_REFRESH_TOGGLE:toggleQuotaRefresh();break;
 case ACT_CREDITS_PREV:creditPage=std::max(0,creditPage-1);break;
 case ACT_CREDITS_NEXT:++creditPage;break;
+case ACT_AUTO_WINDOW:toggleAutoWindow();break;
 case ACT_UPDATE_AUTO:saveAutomaticUpdates();break;
 case ACT_UPDATE_CHECK:startUpdateWorker(true);break;
 case ACT_UPDATE_INSTALL:downloadOrInstallUpdate();break;
@@ -176,15 +177,18 @@ void drawSettings(HWND h){PAINTSTRUCT ps;HDC screen=BeginPaint(h,&ps);RECT r;Get
          pendingResetKey.empty() ? L"Use 1 reset credit..." : L"Retry previous reset",
          RectF(450,452,230,36));
      label(lastUpdate ? L"Last successful read: " + localDate(lastUpdate, true) :
-         L"Waiting for the first Codex reading.", 230, 494, 448, 12, secondary);
-     label(quotaReadMessage, 230, 520, 448, 12, secondary);
-     label(resetMessage, 230, 546, 448, 12, secondary);
+         L"Waiting for the first Codex reading.", 230, 490, 235, 12, secondary);
+     label(quotaReadMessage, 468, 490, 210, 12, secondary);
+     label(resetMessage, 230, 515, 448, 12, secondary);
+     button(ACT_AUTO_WINDOW, autoWindowEnabled ? L"Auto-start next 5-hour window: On" :
+         L"Auto-start next 5-hour window: Off", RectF(230,543,310,31), autoWindowEnabled);
+     label(readAutoWindowStatus(), 230, 577, 448, 12, secondary);
  }
  else if(settingsTab==4){std::vector<uw::data::Conversation*>rows;for(auto&c:savedChats)if(!c.messages.empty()||!c.thread.empty())rows.push_back(&c);std::sort(rows.begin(),rows.end(),[](auto*a,auto*b){return a->updated>b->updated;});historyPage=std::clamp(historyPage,0,std::max(0,((int)rows.size()-1)/6));historyVisibleIds.clear();for(int row=0;row<6;row++){int index=historyPage*6+row;if(index>=(int)rows.size())break;auto&c=*rows[index];historyVisibleIds.push_back(c.id);RectF box(230,105+row*65.f,450,57);visual::fill(g,box,12,c.id==currentChatId?highlight:panel);label(c.title.empty()?L"Untitled conversation":wide(c.title),244,box.Y+1,340,14);time_t timestamp=c.updated;tm local{};localtime_s(&local,&timestamp);wchar_t value[64];wcsftime(value,64,L"%Y-%m-%d %H:%M",&local);label(value,244,box.Y+25,330,11,secondary);settingsActions.push_back({RectF(box.X,box.Y,box.Width-75,box.Height),1000+row*2});button(1001+row*2,L"Delete",RectF(box.GetRight()-72,box.Y+12,62,32));}if(rows.empty())label(L"Your widget conversations will appear here.",230,140,450,14,secondary);button(ACT_HISTORY_PREV,L"Previous",RectF(230,518,100,34));label(std::to_wstring(historyPage+1),428,518,60,14);button(ACT_HISTORY_NEXT,L"Next",RectF(580,518,100,34));}
  else if (settingsTab == 5) {
      label(L"Installed version: " UW_VERSION_W, 230, 108, 440, 16);
-     toggle(ACT_UPDATE_AUTO, L"Automatically check for updates",
-            L"Check GitHub for stable releases once a day.", 153, automaticUpdates);
+     toggle(ACT_UPDATE_AUTO, L"Check daily while running",
+            L"Also checks once at startup for stable releases.", 153, automaticUpdates);
      button(ACT_UPDATE_CHECK, L"Check for updates", RectF(230,231,215,36));
      button(ACT_UPDATE_PAGE, L"Open Release page", RectF(458,231,222,36));
      label(updatesMessage, 230, 281, 450, 13, secondary);

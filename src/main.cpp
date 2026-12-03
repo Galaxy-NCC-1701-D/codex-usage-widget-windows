@@ -36,7 +36,7 @@
 #include "quota_refresh.hpp"
 #include "update_windows.hpp"
 using namespace Gdiplus;
-constexpr UINT WM_DATA=WM_APP+1,WM_TRAY=WM_APP+2,WM_CHAT=WM_APP+3,WM_CREDITS=WM_APP+4,WM_APP_UPDATE=WM_APP+5;
+constexpr UINT WM_DATA=WM_APP+1,WM_TRAY=WM_APP+2,WM_CHAT=WM_APP+3,WM_CREDITS=WM_APP+4,WM_APP_UPDATE=WM_APP+5,WM_AUTO_WINDOW=WM_APP+6;
 enum : UINT { ID_REFRESH=100,ID_LOGIN=101,ID_THEME=103,ID_TOP=104,ID_TASKBAR=105,ID_SHOW=106,ID_QUIT=107,ID_SETTINGS=108,ID_RESET=109,ID_DASHBOARD=110,ID_AUTO=111,ID_DETECT=113,ID_CAPSULE=115,ID_LIGHT=116,ID_DARK=117,ID_STARTUP=118,ID_CHAT=119,ID_CHAT_DIAGNOSTICS=120,ID_HTTPS=121,ID_DEFAULT_TRANSPORT=122,ID_DIRECT_HTTPS=123 };
 HINSTANCE instance;HFONT settingsFont=nullptr;HWND mainWindow,taskWindow,settingsWindow,opacityControl;ULONG_PTR graphicsToken;
 std::wstring configPath,cliPath;bool dark=false,alwaysTop=true,taskEnabled=true,autoTheme=true;bool capsule=false;int expandedWidth=420,expandedHeight=480;int taskFontSize=14;bool chatView=false;int usageWidth=0,usageHeight=0;int opacity=95,taskOffset=0;RECT restored={100,100,500,530};uw::Quota quota;bool fresh=false;time_t lastUpdate=0;std::wstring status=L"Starting...";NOTIFYICONDATAW tray{};std::atomic<bool> stopWorker{false},wantRefresh{true},wantRestart{false},wantDetect{true};std::thread worker;std::mutex pathMutex;
@@ -81,9 +81,38 @@ unsigned quotaReadSequence = 0, activeQuotaRead = 0;
 ULONGLONG quotaReadDeadline = 0;
 bool confirmResetAfterRead = false, resetConfirmationOpen = false;
 std::wstring quotaReadMessage;
+std::atomic<bool> autoWindowEnabled{false};
+std::mutex autoWindowStatusMutex;
+std::wstring autoWindowStatus;
+void setAutoWindowStatus(const std::wstring& value) {
+    {
+        std::lock_guard<std::mutex> lock(autoWindowStatusMutex);
+        if (autoWindowStatus == value) return;
+        autoWindowStatus = value;
+    }
+    if (mainWindow) PostMessageW(mainWindow, WM_AUTO_WINDOW, 0, 0);
+}
+std::wstring readAutoWindowStatus() {
+    if (!autoWindowEnabled) return L"Off. Enabling can use a small amount of quota.";
+    std::lock_guard<std::mutex> lock(autoWindowStatusMutex);
+    return autoWindowStatus.empty() ? L"Waiting for a fresh 5-hour window reading." : autoWindowStatus;
+}
+void toggleAutoWindow() {
+    const bool enable = !autoWindowEnabled.load();
+    if (!WritePrivateProfileStringW(L"Usage", L"AutoStartFiveHourWindow", enable ? L"1" : L"0",
+            configPath.c_str())) {
+        setAutoWindowStatus(L"Could not save the auto-start setting.");
+        return;
+    }
+    autoWindowEnabled = enable;
+    setAutoWindowStatus(L"");
+    if (enable) wantRefresh = true;
+}
 bool updateInstalling();
 
 void loadQuotaPrefs() {
+    autoWindowEnabled = GetPrivateProfileIntW(L"Usage", L"AutoStartFiveHourWindow", 0,
+                                               configPath.c_str()) != 0;
     wchar_t value[16]{};
     GetPrivateProfileStringW(L"Usage", L"RefreshSeconds", L"", value, 16, configPath.c_str());
     refreshIntervalSeconds = uw::refresh::parseInterval(value).value_or(uw::refresh::defaultSeconds);
@@ -129,6 +158,7 @@ struct Child {
  std::string readErrors(){std::string result;DWORD available=0;char bytes[4096];while(errors&&result.size()<32768&&PeekNamedPipe(errors,nullptr,0,nullptr,&available,nullptr)&&available){DWORD got=0;if(!ReadFile(errors,bytes,std::min<DWORD>(available,sizeof(bytes)),&got,nullptr)||!got)break;result.append(bytes,got);}return result;}
  bool send(const std::string&s){std::string line=s+"\n";DWORD n=0;return in&&WriteFile(in,line.data(),(DWORD)line.size(),&n,nullptr)&&n==line.size();}
 };
+#include "auto_window_windows.hpp"
 void backend(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);uw::chat::Session chat;
  std::optional<Mode> previousMode;
  uw::connection::StartupOrder startupOrder(connectionMode.load());
@@ -168,15 +198,19 @@ void backend(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);uw::chat::Session ch
      else publish(false, L"Could not initialize Codex.");
      continue;
  }
+ uw::auto_window::Worker autoWindow;
  uw::transport::Verification transportCheck(runHttps);bool initialized=false,pending=false,resetPending=false;ULONGLONG resetDeadline=0;int quotaId=1000;ULONGLONG deadline=GetTickCount64()+(probing?12000:30000);uw::refresh::Schedule refreshSchedule;unsigned pendingRead=0;std::string buffer,stderrBuffer;bool rejectedProbe=false;
+ auto autoReady = [&] { return !probing && runtimeReady && transportCheck.ready()
+     && !chat.busy() && !resetPending; };
  while(!stopWorker&&!wantRestart){
  stderrBuffer+=child.readErrors();size_t errorEnd;while((errorEnd=stderrBuffer.find('\n'))!=std::string::npos){runtimeIssue(stderrBuffer.substr(0,errorEnd));stderrBuffer.erase(0,errorEnd+1);}if(stderrBuffer.size()>32768){runtimeIssue(stderrBuffer);stderrBuffer.clear();}
  if(WaitForSingleObject(child.process,0)==WAIT_OBJECT_0){publish(false,L"Codex exited - retrying");break;}
  DWORD available=0;if(!PeekNamedPipe(child.out,nullptr,0,nullptr,&available,nullptr)){publish(false,L"Connection closed - retrying");break;}
  if(available){char chunk[32768];DWORD n=0;if(!ReadFile(child.out,chunk,std::min<DWORD>(available,sizeof(chunk)),&n,nullptr)||!n)break;buffer.append(chunk,n);if(buffer.size()>4*1024*1024){publish(false,L"Invalid oversized server response");break;}
  size_t end;while(!wantRestart&&(end=buffer.find('\n'))!=std::string::npos){auto response=buffer.substr(0,end);buffer.erase(0,end+1);try{auto root=uw::Parser(response).parse();const auto&id=root.at("id");
+ if (autoWindow.handle(child, root, autoReady(), GetTickCount64())) continue;
  if(id.type==uw::Json::Number&&id.number==1){if(root.has("error")){publish(false,L"Codex initialization failed");if(probing)rejectedProbe=true;else wantRestart=true;break;}initialized=true;transportCheck.begin(GetTickCount64());child.send(R"({"method":"initialized","params":{}})");child.send(R"({"id":4,"method":"config/read","params":{}})");wantRefresh=true;}
- else if(id.type==uw::Json::Number&&id.number==4){if(transportCheck.observe(root)){auto&effective=root.at("result").at("config");auto&codeMode=effective.at("features").at("code_mode");auto&enabled=codeMode.type==uw::Json::Boolean?codeMode:codeMode.at("enabled");runtimeUpdate(enabled.type==uw::Json::Boolean?(enabled.number?"Effective Code Mode: enabled despite requested override":"Effective Code Mode: disabled (config verified)"):"Effective Code Mode: backend did not report the feature setting");runtimeUpdate(transportCheck.reason());chat.configureIsolation(effective);chat.transportLabel=narrow(uw::connection::label(runMode))+"; configuration verified";chat.connected();}else{runtimeUpdate(transportCheck.reason());chat.transportLabel="Connection configuration rejected: "+transportCheck.reason();publishChat({uw::chat::Event::Error,transportCheck.reason()+(runHttps?". Check Connection settings or try Default (WebSocket).":". Check Connection settings and backend compatibility.")});}}
+ else if(id.type==uw::Json::Number&&id.number==4){if(transportCheck.observe(root)){auto&effective=root.at("result").at("config");auto&codeMode=effective.at("features").at("code_mode");auto&enabled=codeMode.type==uw::Json::Boolean?codeMode:codeMode.at("enabled");runtimeUpdate(enabled.type==uw::Json::Boolean?(enabled.number?"Effective Code Mode: enabled despite requested override":"Effective Code Mode: disabled (config verified)"):"Effective Code Mode: backend did not report the feature setting");runtimeUpdate(transportCheck.reason());chat.configureIsolation(effective);chat.transportLabel=narrow(uw::connection::label(runMode))+"; configuration verified";chat.connected();if(autoWindowEnabled)wantRefresh=true;}else{runtimeUpdate(transportCheck.reason());chat.transportLabel="Connection configuration rejected: "+transportCheck.reason();publishChat({uw::chat::Event::Error,transportCheck.reason()+(runHttps?". Check Connection settings or try Default (WebSocket).":". Check Connection settings and backend compatibility.")});}}
  else if(id.type==uw::Json::Number&&id.number==500){resetPending=false;if(root.has("error"))publishChat({uw::chat::Event::ResetResult,"unknown"});else{publishChat({uw::chat::Event::ResetResult,root.at("result").at("outcome").str});}}
  else if((pending&&id.type==uw::Json::Number&&id.number==quotaId)||root.at("method").str=="account/rateLimits/updated"){
  const bool reply = pending && id.type == uw::Json::Number && id.number == quotaId;
@@ -205,6 +239,14 @@ void backend(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);uw::chat::Session ch
      auto credits = uw::data::credits(root);
      if (reply || credits.known) publishCredits(credits);
      auto q = uw::extract(root);
+     if (reply && GetTickCount64() <= deadline && autoWindowEnabled) {
+         auto isolated = chat.isolation;
+         const auto search = isolated.find("\"web_search\":\"live\"");
+         if (search != std::string::npos)
+             isolated.replace(search, sizeof("\"web_search\":\"live\"") - 1,
+                              "\"web_search\":\"disabled\"");
+         autoWindow.quota(child, root, autoReady(), isolated, narrow(chatDirectory), GetTickCount64());
+     }
      publish(true, q.five.available || q.week.available ? L"Connected" :
          L"No 5h / weekly window provided", q, sequence);
  } else if (reply) {
@@ -218,11 +260,12 @@ void backend(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);uw::chat::Session ch
  else{auto recordError=[&](const uw::Json&error){runtimeIssue(error.type==uw::Json::String?error.str:error.at("message").str);};recordError(root.at("error"));recordError(root.at("params").at("error"));recordError(root.at("params").at("item").at("error"));auto method=root.at("method").str;if(method=="warning"||method=="configWarning")recordError(root.at("params"));const auto&item=root.at("params").at("item");if(item.at("type").str=="webSearch"&&(item.at("status").str=="failed"||item.at("status").str=="error"))runtimeUpdate("Web search: backend reported tool failure.");if(item.at("type").str=="dynamicToolCall"&&item.at("tool").str=="create_output"&&item.at("success").type==uw::Json::Boolean)runtimeUpdate(item.at("success").number?"Output tool: backend reported success.":"Output tool: backend reported failure.");if(item.at("type").str=="dynamicToolCall"&&item.at("success").type==uw::Json::Boolean&&!item.at("success").number)for(auto&content:item.at("contentItems").arr){runtimeIssue(content.at("text").str);}chat.handle(root,GetTickCount64());}
  }catch(...){if(!response.empty()&&response[0]=='{')chat.protocolProblem(GetTickCount64());}}}
  if (rejectedProbe || wantRestart) break;
- auto now=GetTickCount64();if(resetPending&&now>resetDeadline){resetPending=false;publishChat({uw::chat::Event::ResetResult,"unknown"});}if(initialized&&transportCheck.tick(now)){runtimeUpdate(transportCheck.reason());publishChat({uw::chat::Event::Error,transportCheck.reason()+". Restart the widget to retry configuration verification."});}if(!initialized&&now>deadline){publish(false,L"Codex startup timed out");break;}if(pending&&now>deadline){if(probing)break;publish(false,L"Quota request timed out.",{},pendingRead);pending=false;pendingRead=0;refreshSchedule.complete(now,false);}
+ auto now=GetTickCount64();autoWindow.tick(child,now);if(resetPending&&now>resetDeadline){resetPending=false;publishChat({uw::chat::Event::ResetResult,"unknown"});}if(initialized&&transportCheck.tick(now)){runtimeUpdate(transportCheck.reason());publishChat({uw::chat::Event::Error,transportCheck.reason()+". Restart the widget to retry configuration verification."});}if(!initialized&&now>deadline){publish(false,L"Codex startup timed out");break;}if(pending&&now>deadline){if(probing)break;publish(false,L"Quota request timed out.",{},pendingRead);pending=false;pendingRead=0;refreshSchedule.complete(now,false);}
  if (!probing) {std::deque<ChatAction>actions;{std::lock_guard<std::mutex>lock(chatMutex);actions.swap(chatActions);}for(auto&a:actions){if(a.kind==0){if(!runtimeReady){publishChat({uw::chat::Event::Error,"A complete Codex runtime could not be started. Open Codex desktop, then use Detect desktop Codex. Search and file tools were not called.",a.context});continue;}if(!transportCheck.ready()){publishChat({uw::chat::Event::Error,transportCheck.reason()+". Check Connection settings.",a.context});continue;}if(chat.context!=a.context)chat.bind(a.thread,a.context);chat.select(a.model,a.effort);chat.submit(a.text,narrow(chatDirectory),now,a.images);}else if(a.kind==1)chat.stop(now);else if(a.kind==4)chat.refreshModels();else if(a.kind==5)chat.bind(a.thread,a.context);else if(a.kind==6)chat.erase(a.text,now);else if(a.kind==8&&!resetPending){child.send("{\"id\":500,\"method\":\"account/rateLimitResetCredit/consume\",\"params\":{\"idempotencyKey\":"+uw::chat::quote(a.text)+"}}");resetPending=true;resetDeadline=now+30000;}}
  chat.tick(now);flush(&child);if(chat.restart)wantRestart=true;
  if (initialized && !pending) {
-     const bool requested = requestedQuotaRead.load() || wantRefresh.load();
+     const bool requested = requestedQuotaRead.load() || wantRefresh.load() ||
+         (!probing && autoWindow.polling(now));
      if (refreshSchedule.due(now, automaticQuotaSeconds.load(), requested)) {
          wantRefresh.exchange(false);
          pendingRead = probing ? 0 : requestedQuotaRead.exchange(0);
@@ -230,12 +273,14 @@ void backend(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);uw::chat::Session ch
          if (!child.send("{\"id\":" + std::to_string(quotaId) +
              ",\"method\":\"account/rateLimits/read\"}")) break;
          pending = true;
+         autoWindow.notePoll(now);
          deadline = now + (probing ? 12000 : 25000);
      }
  }
  }
  Sleep(30);}
  if (probing && !stopWorker && !wantRestart) startupProbeFailed();
+ if (!stopWorker) autoWindow.disconnected(child);
  runtimeIssue(stderrBuffer+child.readErrors());if(pendingRead&&!stopWorker)publish(false,L"Codex connection closed.",{},pendingRead);if(resetPending){publishChat({uw::chat::Event::ResetResult,"unknown"});}chat.disconnected();flush(nullptr);if(!stopWorker&&!probing)for(int i=0;i<20&&!stopWorker&&!wantRestart;i++)Sleep(100);
  }CoUninitialize();}
 
@@ -297,6 +342,7 @@ case WM_MOUSEWHEEL:if(chatView&&!capsule){chatScroll=std::clamp(chatScroll-GET_W
 case WM_CHAT:{auto*e=(uw::chat::Event*)l;receiveChat(*e);delete e;InvalidateRect(h,nullptr,FALSE);return 0;}
 case WM_EXITSIZEMOVE:save();return 0;case WM_SIZE:InvalidateRect(h,nullptr,FALSE);return 0;case WM_DPICHANGED:{auto*r=(RECT*)l;SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);return 0;}
  case WM_CREDITS:{auto*p=(uw::data::Credits*)l;resetCredits=*p;creditsUpdated=time(nullptr);delete p;if(settingsWindow)InvalidateRect(settingsWindow,nullptr,FALSE);return 0;}
+ case WM_AUTO_WINDOW: repaintSettings(); return 0;
  case WM_APP_UPDATE: {
      std::unique_ptr<AppUpdateResult> result(reinterpret_cast<AppUpdateResult*>(l));
      receiveAppUpdate(*result);
@@ -334,4 +380,4 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR args,int){instance=hi;if(args&
  wchar_t app[32768];GetEnvironmentVariableW(L"LOCALAPPDATA",app,32768);std::wstring dir=std::wstring(app)+L"\\UsageWidget";CreateDirectoryW(dir.c_str(),nullptr);configPath=dir+L"\\settings.ini";chatDirectory=dir+L"\\chat-workspace";CreateDirectoryW(chatDirectory.c_str(),nullptr);dataDir=dir;loadQuotaPrefs();loadUpdatePrefs();loadNotificationPrefs();loadConnectionPreferences();taskFontSize=std::clamp((int)GetPrivateProfileIntW(L"Appearance",L"TaskFontSize",14,configPath.c_str()),12,22);if(GetPrivateProfileIntW(L"Appearance",L"FontSizingVersion",0,configPath.c_str())<4){taskFontSize=14;WritePrivateProfileStringW(L"Appearance",L"FontSizingVersion",L"4",configPath.c_str());WritePrivateProfileStringW(L"Appearance",L"TaskFontSize",std::to_wstring(taskFontSize).c_str(),configPath.c_str());}dark=GetPrivateProfileIntW(L"Appearance",L"Dark",0,configPath.c_str())!=0;autoTheme=GetPrivateProfileIntW(L"Appearance",L"Auto",1,configPath.c_str())!=0;if(autoTheme)dark=!systemLight();opacity=std::clamp((int)GetPrivateProfileIntW(L"Appearance",L"Opacity",95,configPath.c_str()),25,100);alwaysTop=GetPrivateProfileIntW(L"Window",L"Topmost",1,configPath.c_str())!=0;taskEnabled=GetPrivateProfileIntW(L"Window",L"Taskbar",1,configPath.c_str())!=0;taskOffset=(int)GetPrivateProfileIntW(L"Window",L"TaskOffset",0,configPath.c_str());wchar_t path[32768];GetPrivateProfileStringW(L"Connection",L"CodexPath",L"",path,32768,configPath.c_str());cliPath=path;if(cliPath.empty()||GetFileAttributesW(cliPath.c_str())==INVALID_FILE_ATTRIBUTES)cliPath=findCli();if(!cliPath.empty())wantDetect=false;
  WNDCLASSW wc{};wc.style=CS_DBLCLKS;wc.hInstance=hi;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=L"UsageWidget";wc.lpfnWndProc=MainProc;wc.hIcon=LoadIconW(hi,MAKEINTRESOURCEW(1));RegisterClassW(&wc);wc.lpszClassName=L"UsageTaskbar";wc.lpfnWndProc=TaskProc;RegisterClassW(&wc);wc.lpszClassName=L"UsageSettings";wc.lpfnWndProc=SettingsProc;RegisterClassW(&wc);
  int x=(int)GetPrivateProfileIntW(L"Window",L"X",100,configPath.c_str()),y=(int)GetPrivateProfileIntW(L"Window",L"Y",100,configPath.c_str()),width=std::clamp((int)GetPrivateProfileIntW(L"Window",L"W",420,configPath.c_str()),(int)(368*GetDpiForSystem()/96.f),(int)(900*GetDpiForSystem()/96.f)),height=std::clamp((int)GetPrivateProfileIntW(L"Window",L"H",480,configPath.c_str()),(int)(480*GetDpiForSystem()/96.f),(int)(1100*GetDpiForSystem()/96.f));expandedWidth=width;expandedHeight=height;capsule=GetPrivateProfileIntW(L"Window",L"Capsule",0,configPath.c_str())!=0;if(capsule){width=(int)(280*GetDpiForSystem()/96.f);height=(int)(80*GetDpiForSystem()/96.f);}RECT candidate{x,y,x+width,y+height};if(!MonitorFromRect(&candidate,MONITOR_DEFAULTTONULL)){x=y=100;}
- mainWindow=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|(alwaysTop?WS_EX_TOPMOST:0),L"UsageWidget",L"Usage",WS_POPUP|WS_THICKFRAME,x,y,width,height,nullptr,nullptr,hi,nullptr);if(!mainWindow)return 1;taskWindow=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"UsageTaskbar",L"Usage readout",WS_POPUP,0,0,205,48,nullptr,nullptr,hi,nullptr);taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");initializeHistory();restoreLastConversation();DragAcceptFiles(mainWindow,TRUE);appearance();addTray();positionTask();SetTimer(mainWindow,1,1000,nullptr);ShowWindow(mainWindow,SW_SHOW);worker=std::thread(backend);MSG m;while(GetMessageW(&m,nullptr,0,0)>0){if(settingsWindow&&IsDialogMessageW(settingsWindow,&m))continue;TranslateMessage(&m);DispatchMessageW(&m);}stopWorker=true;if(worker.joinable())worker.join();if(updateWorker.joinable())updateWorker.join();if(installerProcess)CloseHandle(installerProcess);downloadedInstaller.reset();while(PeekMessageW(&m,nullptr,WM_APP_UPDATE,WM_APP_UPDATE,PM_REMOVE))delete reinterpret_cast<AppUpdateResult*>(m.lParam);for(auto&t:imageWorkers)if(t.joinable())t.join();while(PeekMessageW(&m,nullptr,WM_DATA,WM_DATA,PM_REMOVE))delete(Update*)m.lParam;while(PeekMessageW(&m,nullptr,WM_CHAT,WM_CHAT,PM_REMOVE))delete(uw::chat::Event*)m.lParam;while(PeekMessageW(&m,nullptr,WM_CREDITS,WM_CREDITS,PM_REMOVE))delete(uw::data::Credits*)m.lParam;imageCache.clear();if(settingsFont)DeleteObject(settingsFont);GdiplusShutdown(graphicsToken);CoUninitialize();if(singleton)CloseHandle(singleton);return 0;}
+ mainWindow=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|(alwaysTop?WS_EX_TOPMOST:0),L"UsageWidget",L"Usage",WS_POPUP|WS_THICKFRAME,x,y,width,height,nullptr,nullptr,hi,nullptr);if(!mainWindow)return 1;taskWindow=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"UsageTaskbar",L"Usage readout",WS_POPUP,0,0,205,48,nullptr,nullptr,hi,nullptr);taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");initializeHistory();restoreLastConversation();DragAcceptFiles(mainWindow,TRUE);appearance();addTray();positionTask();SetTimer(mainWindow,1,1000,nullptr);ShowWindow(mainWindow,SW_SHOW);worker=std::thread(backend);checkUpdateOnLaunch();MSG m;while(GetMessageW(&m,nullptr,0,0)>0){if(settingsWindow&&IsDialogMessageW(settingsWindow,&m))continue;TranslateMessage(&m);DispatchMessageW(&m);}stopWorker=true;if(worker.joinable())worker.join();if(updateWorker.joinable())updateWorker.join();if(installerProcess)CloseHandle(installerProcess);downloadedInstaller.reset();while(PeekMessageW(&m,nullptr,WM_APP_UPDATE,WM_APP_UPDATE,PM_REMOVE))delete reinterpret_cast<AppUpdateResult*>(m.lParam);for(auto&t:imageWorkers)if(t.joinable())t.join();while(PeekMessageW(&m,nullptr,WM_DATA,WM_DATA,PM_REMOVE))delete(Update*)m.lParam;while(PeekMessageW(&m,nullptr,WM_CHAT,WM_CHAT,PM_REMOVE))delete(uw::chat::Event*)m.lParam;while(PeekMessageW(&m,nullptr,WM_CREDITS,WM_CREDITS,PM_REMOVE))delete(uw::data::Credits*)m.lParam;imageCache.clear();if(settingsFont)DeleteObject(settingsFont);GdiplusShutdown(graphicsToken);CoUninitialize();if(singleton)CloseHandle(singleton);return 0;}
